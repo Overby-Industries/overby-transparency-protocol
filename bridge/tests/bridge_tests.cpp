@@ -715,15 +715,17 @@ static void test_a_time_past_year_9999_is_refused() {
     CHECK(!event.ok);
     CHECK(contains(event.error, "not a valid OTF-1 packet"));
 
-    // libotb1 has its own copy of the timestamp code and still decodes it, so
-    // the bridge refuses it by libotf1's rule rather than stamp a record no
-    // OTB-1 reader could read back.
+    // The pinned libotb1 has its own copy of the timestamp code and still
+    // decodes it, so the bridge refuses it by libotf1's rule rather than stamp
+    // a record no OTB-1 reader could read back. A libotb1 that takes its
+    // timestamps from libotf1 refuses it while decoding; either way it is out.
     const std::string late_record = replaced(otb1_example("land-purchase.json"),
                                              "2025-03-14T14:00:00Z", kPastTheEnd);
     const otp::Published record =
         bridge.publish_otb1(late_record, otb1_replace(otp::VendorKind::LegalEntity));
     CHECK(!record.ok);
-    CHECK(contains(record.error, "after 9999-12-31T23:59:59.999Z"));
+    CHECK(contains(record.error, "after 9999-12-31T23:59:59.999Z") ||
+          contains(record.error, "not a valid OTB-1 record"));
     CHECK(record.stamped.empty());
 
     // The same record a millisecond earlier, at the last representable instant,
