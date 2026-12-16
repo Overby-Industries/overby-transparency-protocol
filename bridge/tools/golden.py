@@ -48,7 +48,6 @@ import argparse
 import hashlib
 import json
 import sys
-from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 BRIDGE = Path(__file__).resolve().parent.parent
@@ -57,18 +56,15 @@ GOLDEN = BRIDGE / "tests" / "golden.txt"
 WITHHELD_VENDOR = "[withheld: natural person]"
 
 sys.path.insert(0, str(DEPS / "telemetry-protocol" / "tools"))
-import validate  # noqa: E402  (telemetry-protocol's validator: real RFC 3339 parsing)
+# telemetry-protocol's own timestamp code, which this script uses rather than
+# keeping a copy: validate.py parses a timestamp (real RFC 3339, refusing an
+# instant whose UTC year has five digits) and canonical.py writes one. OTB-1
+# writes times exactly as OTF-1 does, so both schemas go through them.
+import canonical  # noqa: E402
 
 
 def timestamp(text):
-    ms = validate.parse_timestamp_ms(text)
-    if ms is None:
-        raise ValueError(f"not a timestamp: {text!r}")
-    moment = datetime(1970, 1, 1, tzinfo=timezone.utc) + timedelta(milliseconds=ms)
-    out = moment.strftime("%Y-%m-%dT%H:%M:%S")
-    if ms % 1000:
-        out += f".{ms % 1000:03d}"
-    return out + "Z"
+    return json.loads(canonical.write_timestamp(text))
 
 
 def number(x):

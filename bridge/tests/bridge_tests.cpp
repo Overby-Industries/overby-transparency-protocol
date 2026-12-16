@@ -693,6 +693,54 @@ static void test_otf1_and_otb1_share_one_ledger() {
     CHECK_EQ(bridge.verify_otf1(otf1::encode(crossed)).verdict, otp::Verdict::EntryMismatch);
 }
 
+static void test_a_time_past_year_9999_is_refused() {
+    TEST("a time whose UTC year has five digits is refused, as OTF-1 and as OTB-1");
+
+    otp::Ledger ledger = make_ledger();
+    otp::Bridge bridge(ledger);
+
+    // The last instant a four-digit year can say is published, and its stamp
+    // still reads back as the same time.
+    const otp::Published last = bridge.publish_otf1(
+        replaced(refinery(), "2025-03-02T09:12:00Z", "9999-12-31T23:59:59.999Z"));
+    CHECK(last.ok);
+    CHECK(contains(last.stamped, "\"timestamp\":\"9999-12-31T23:59:59.999Z\""));
+    CHECK(bridge.verify_otf1(last.stamped).verified());
+
+    // Written in 9999, but at -01:00 it is 10000-01-01T00:59:59Z. libotf1
+    // refuses the packet before the bridge sees a time.
+    const char* kPastTheEnd = "9999-12-31T23:59:59-01:00";
+    const otp::Published event = bridge.publish_otf1(
+        replaced(refinery(), "2025-03-02T09:12:00Z", kPastTheEnd));
+    CHECK(!event.ok);
+    CHECK(contains(event.error, "not a valid OTF-1 packet"));
+
+    // The pinned libotb1 has its own copy of the timestamp code and still
+    // decodes it, so the bridge refuses it by libotf1's rule rather than stamp
+    // a record no OTB-1 reader could read back. A libotb1 that takes its
+    // timestamps from libotf1 refuses it while decoding; either way it is out.
+    const std::string late_record = replaced(otb1_example("land-purchase.json"),
+                                             "2025-03-14T14:00:00Z", kPastTheEnd);
+    const otp::Published record =
+        bridge.publish_otb1(late_record, otb1_replace(otp::VendorKind::LegalEntity));
+    CHECK(!record.ok);
+    CHECK(contains(record.error, "after 9999-12-31T23:59:59.999Z") ||
+          contains(record.error, "not a valid OTB-1 record"));
+    CHECK(record.stamped.empty());
+
+    // The same record a millisecond earlier, at the last representable instant,
+    // goes in and comes back out valid.
+    const otp::Published edge = bridge.publish_otb1(
+        replaced(otb1_example("land-purchase.json"), "2025-03-14T14:00:00Z",
+                 "9999-12-31T23:59:59.999Z"),
+        otb1_replace(otp::VendorKind::LegalEntity));
+    CHECK(edge.ok);
+    CHECK(valid_otb1(edge.stamped));
+    CHECK(bridge.verify_otb1(edge.stamped).verified());
+
+    CHECK_EQ(ledger.size(), size_t{2});  // the two at the edge, and nothing else
+}
+
 int main() {
     std::printf("Overby Ledger bridge %s\n\n", otp::OTP_VERSION);
 
@@ -714,6 +762,7 @@ int main() {
     test_otb1_default_refuses_legacy_tokens();
     test_otb1_altered_record_does_not_verify();
     test_otf1_and_otb1_share_one_ledger();
+    test_a_time_past_year_9999_is_refused();
 
     std::printf("\n%d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;

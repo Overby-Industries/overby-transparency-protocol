@@ -2,6 +2,8 @@
 
 #include <algorithm>
 
+#include <otf1/time.hpp>
+
 #include "sha256.hpp"
 
 namespace otp {
@@ -44,6 +46,28 @@ std::string shown(const std::string& s) {
         if (static_cast<unsigned char>(c) < 0x20) c = ' ';
     }
     return out;
+}
+
+// Why a record's time keeps it out of the ledger, or an empty string when it does not.
+// `what` is "an event" or "a record".
+//
+// The answer comes from libotf1's timestamp code, which is the one
+// implementation of an Overby timestamp the repositories share (OTB-1 writes
+// times exactly as OTF-1 does). A time is publishable when it is after 1970,
+// so it fits the ledger's unsigned tick, and when libotf1 can write it and read
+// it back: that is, its UTC year has four digits. An offset can carry a written
+// 9999-12-31T23:59:59-01:00 into the year 10000 UTC. libotf1 refuses such a
+// packet when it decodes it; libotb1 still accepts one, and its encoder would
+// then stamp a five-digit year that no OTB-1 reader takes. This keeps it out.
+std::string unpublishable_time(otf1::TimeMs t, const char* what) {
+    if (t < 0) return std::string(what) + " dated before 1970 cannot be published";
+    otf1::TimeMs back = 0;
+    if (!otf1::parseTimestamp(otf1::formatTimestamp(t), back) || back != t) {
+        return std::string(what) +
+               " dated after 9999-12-31T23:59:59.999Z cannot be published: its UTC "
+               "time has no four-digit year, so it cannot be written back as a timestamp";
+    }
+    return std::string();
 }
 
 Published failure(const std::string& why) {
@@ -166,7 +190,8 @@ Published Bridge::publish_otf1(const std::string& text, const PublishOptions& op
         return failure("only OTF-1 event packets are published; a status, heartbeat, "
                        "assignment or ack is bookkeeping, not the public record");
     }
-    if (event->timestamp < 0) return failure("an event dated before 1970 cannot be published");
+    const std::string why_not = unpublishable_time(event->timestamp, "an event");
+    if (!why_not.empty()) return failure(why_not);
 
     const std::string digest = detail::sha256_hex(canonical_otf1(*event));
 
@@ -197,7 +222,8 @@ Published Bridge::publish_otb1(const std::string& text, const Otb1Options& optio
     otb1::Record record;
     std::string why;
     if (!otb1::decode(text, record, &why)) return failure("not a valid OTB-1 record: " + why);
-    if (record.timestamp < 0) return failure("a record dated before 1970 cannot be published");
+    const std::string why_not = unpublishable_time(record.timestamp, "a record");
+    if (!why_not.empty()) return failure(why_not);
 
     const std::string vendor = record.financials.vendor;
     const bool withheld = options.vendor != VendorKind::LegalEntity;
