@@ -9,7 +9,9 @@
 // are actually prevented, and each has a test that tries to commit it.
 
 #include <cstdio>
+#include <stdexcept>
 #include <string>
+#include <vector>
 
 #include "otp/otp_ledger.h"
 #include "otp/otp_registry.h"
@@ -694,6 +696,375 @@ static void test_two_registries_collecting_the_same_sources_agree() {
     CHECK(mine.digest() != drifted.digest());
 }
 
+// ---------------------------------------------------------------------------
+// Schema governance — design record §6.6, rules 2 and 3
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// A ledger that published two entries under 1.0.0, changed to 1.1.0, and
+// published one more.
+otp::Ledger ledger_with_schema_change() {
+    otp::Ledger l = make_ledger();
+    l.set_instance("overby-ops", "CUR-X.5/1.0.0");
+    l.publish(otp::SUBJ_INSTITUTION, "vendor-corp", "procurement",
+              otp::ST_DETERMINED, 10, 2, "OTB-1", "land purchase");
+    l.publish(otp::SUBJ_INSTITUTION, "vendor-corp", "procurement",
+              otp::ST_DETERMINED, 20, 2, "OTB-1", "survey contract");
+    l.change_schema("CUR-X.5/1.1.0", 30, "CUR-X.5 amendment 1");
+    l.publish(otp::SUBJ_INSTITUTION, "vendor-corp", "procurement",
+              otp::ST_DETERMINED, 40, 2, "OTB-1", "drilling rig");
+    return l;
+}
+
+// THE FORGER. A publisher who controls every copy knows the hash function and
+// can recompute every hash after an edit — otp_ledger.h says so, and says that
+// nothing cryptographic stops it. These tests take that publisher's side: they
+// re-chain an edited history honestly, so every hash checks out, and show that
+// verify() still refuses what the schema rule forbids. Written from the
+// published canonical form, not from the library's internals, which is all a
+// forger has.
+constexpr uint64_t kOffset = 1469598103934665603ull;
+constexpr uint64_t kPrime = 1099511628211ull;
+
+void f_u64(uint64_t& h, uint64_t v) {
+    for (int i = 0; i < 8; ++i) {
+        h ^= static_cast<uint8_t>(v >> (i * 8));
+        h *= kPrime;
+    }
+}
+
+void f_str(uint64_t& h, const std::string& s) {
+    for (char c : s) {
+        h ^= static_cast<uint8_t>(c);
+        h *= kPrime;
+    }
+    h ^= 0xFF;
+    h *= kPrime;
+}
+
+uint64_t forge_hash(const otp::Entry& e) {
+    uint64_t h = kOffset;
+    f_u64(h, e.prev_hash);
+    f_str(h, e.instance);
+    f_str(h, e.schema_version);
+    f_u64(h, e.seq);
+    f_u64(h, e.tick);
+    f_str(h, e.kind);
+    f_str(h, e.citation);
+    f_str(h, e.detail);
+    f_u64(h, e.severity);
+    f_u64(h, static_cast<uint64_t>(e.disclosure));
+    f_str(h, e.subject_id);
+    f_u64(h, e.subject_commitment);
+    f_u64(h, static_cast<uint64_t>(e.standing));
+    f_u64(h, e.corrects_seq);
+    return h;
+}
+
+// Re-chain `entries` from the first one and write them out as canonical text
+// under the given header. The test entries contain no tab, newline or
+// backslash, so no escaping is needed.
+std::string forge_canonical(const std::string& instance,
+                            const std::string& header_schema,
+                            std::vector<otp::Entry> entries) {
+    uint64_t prev = 0;
+    std::string out = "OTP\t" + std::string(otp::OTP_VERSION) + "\t" +
+                      instance + "\t" + header_schema + "\n";
+    for (otp::Entry& e : entries) {
+        e.prev_hash = prev;
+        e.entry_hash = forge_hash(e);
+        prev = e.entry_hash;
+        out += e.instance + "\t" + e.schema_version + "\t" +
+               std::to_string(e.seq) + "\t" + std::to_string(e.tick) + "\t" +
+               e.kind + "\t" + e.citation + "\t" + e.detail + "\t" +
+               std::to_string(e.severity) + "\t" +
+               std::to_string(static_cast<unsigned>(e.disclosure)) + "\t" +
+               e.subject_id + "\t" + std::to_string(e.subject_commitment) +
+               "\t" + std::to_string(static_cast<unsigned>(e.standing)) +
+               "\t" + std::to_string(e.corrects_seq) + "\t" +
+               std::to_string(e.prev_hash) + "\t" +
+               std::to_string(e.entry_hash) + "\n";
+    }
+    return out;
+}
+
+otp::Integrity verify_text(const std::string& text) {
+    otp::Ledger l;
+    otp::Integrity bad;
+    bad.intact = false;
+    bad.reason = "did not parse";
+    if (!otp::Ledger::from_canonical(text, &l)) return bad;
+    return l.verify();
+}
+
+bool reason_has(const otp::Integrity& r, const char* what) {
+    return r.reason.find(what) != std::string::npos;
+}
+
+}  // namespace
+
+static void test_the_forger_is_faithful() {
+    TEST("the test forger reproduces honest ledgers byte for byte, so a "
+         "refusal below is the rule's doing and not the forger's mistake");
+
+    const otp::Ledger plain = ledger_with_schema_change();
+    const std::string forged =
+        forge_canonical("overby-ops", "CUR-X.5/1.1.0", plain.entries());
+    CHECK_EQ(forged, plain.to_canonical());
+    CHECK(verify_text(forged).intact);
+}
+
+static void test_a_schema_change_is_an_entry() {
+    TEST("a schema change is itself an entry, published under the old schema "
+         "(design record §6.6, rule 2)");
+
+    const otp::Ledger l = ledger_with_schema_change();
+    CHECK(l.verify().intact);
+    CHECK_EQ(l.size(), size_t{4});
+
+    const otp::Entry* change = l.get(3);
+    CHECK(change != nullptr);
+    if (change == nullptr) return;
+
+    // In sequence like anything else, so a gap or rewrite around it is caught
+    // the same way as around any entry.
+    CHECK_EQ(change->kind, std::string(otp::SCHEMA_CHANGE_KIND));
+    CHECK_EQ(change->schema_version, std::string("CUR-X.5/1.0.0"));
+    CHECK_EQ(change->detail, std::string("CUR-X.5/1.1.0"));
+    CHECK_EQ(change->citation, std::string("CUR-X.5 amendment 1"));
+    CHECK(change->standing == otp::ST_DETERMINED);
+
+    // The ledger changing its own rules is named conduct, findable by anyone.
+    CHECK(change->disclosure == otp::DISC_NAMED);
+    const std::vector<uint64_t> own = l.entries_naming("overby-ops");
+    CHECK_EQ(own.size(), size_t{1});
+    CHECK(!own.empty() && own[0] == 3);
+
+    CHECK_EQ(l.schema_version(), std::string("CUR-X.5/1.1.0"));
+
+    // The mirrored form keeps all of it.
+    otp::Ledger copy;
+    CHECK(otp::Ledger::from_canonical(l.to_canonical(), &copy));
+    CHECK(copy.verify().intact);
+    CHECK_EQ(copy.schema_version(), std::string("CUR-X.5/1.1.0"));
+    CHECK(copy.compare(l).identical);
+
+    // A correction made after the change is published under the new schema,
+    // even when what it corrects was published under the old one.
+    otp::Ledger later = ledger_with_schema_change();
+    const otp::Entry* fix = later.correct(1, otp::ST_OVERTURNED, 50, "appeal");
+    CHECK(fix != nullptr);
+    if (fix != nullptr) {
+        CHECK_EQ(fix->schema_version, std::string("CUR-X.5/1.1.0"));
+    }
+    CHECK_EQ(later.get(1)->schema_version, std::string("CUR-X.5/1.0.0"));
+    CHECK(later.verify().intact);
+}
+
+static void test_old_entries_keep_their_schema() {
+    TEST("entries keep the schema they were published under and are never "
+         "reinterpreted (design record §6.6, rule 3)");
+
+    const otp::Ledger l = ledger_with_schema_change();
+    CHECK_EQ(l.get(1)->schema_version, std::string("CUR-X.5/1.0.0"));
+    CHECK_EQ(l.get(2)->schema_version, std::string("CUR-X.5/1.0.0"));
+    CHECK_EQ(l.get(4)->schema_version, std::string("CUR-X.5/1.1.0"));
+
+    // A reader of the presentation form sees each entry's version, not only
+    // the version now in force.
+    const std::string js = l.to_json();
+    CHECK(js.find("{\"seq\":1,\"schema\":\"CUR-X.5/1.0.0\"") != std::string::npos);
+    CHECK(js.find("{\"seq\":4,\"schema\":\"CUR-X.5/1.1.0\"") != std::string::npos);
+}
+
+static void test_a_schema_change_cannot_be_quiet() {
+    TEST("a schema version cannot change without an entry announcing it, even "
+         "with every hash recomputed (design record §6.6)");
+
+    // An honest three-entry history under 1.0.0, then the third entry moved to
+    // a narrower 0.9.0 and the chain recomputed. Every hash is valid. What
+    // gives it away is that nothing announced the change.
+    otp::Ledger honest = make_ledger();
+    honest.set_instance("overby-ops", "CUR-X.5/1.0.0");
+    for (uint64_t t = 1; t <= 3; ++t) {
+        honest.publish(otp::SUBJ_INSTITUTION, "vendor-corp", "procurement",
+                       otp::ST_DETERMINED, t * 10, 2, "OTB-1", "spend");
+    }
+    std::vector<otp::Entry> es = honest.entries();
+    es[2].schema_version = "CUR-X.5/0.9.0";
+
+    const otp::Integrity r =
+        verify_text(forge_canonical("overby-ops", "CUR-X.5/0.9.0", es));
+    CHECK(!r.intact);
+    CHECK_EQ(r.first_bad_seq, uint64_t{3});
+    CHECK(reason_has(r, "without a schema-change entry"));
+
+    // Moving the whole history, header and all, to the new version is not a
+    // schema change at all: it is a different ledger from every copy taken
+    // before, which is compare()'s job and the registry's. Shown so the limit
+    // is stated rather than assumed: verify() alone accepts it.
+    for (otp::Entry& e : es) e.schema_version = "CUR-X.5/0.9.0";
+    const std::string moved = forge_canonical("overby-ops", "CUR-X.5/0.9.0", es);
+    CHECK(verify_text(moved).intact);
+    otp::Ledger moved_l;
+    CHECK(otp::Ledger::from_canonical(moved, &moved_l));
+    CHECK(!moved_l.compare(honest).identical);
+    CHECK_EQ(moved_l.compare(honest).first_differing_seq, uint64_t{1});
+}
+
+static void test_an_announcement_cannot_be_removed() {
+    TEST("dropping the announcement and renumbering is caught, even with every "
+         "hash recomputed");
+
+    std::vector<otp::Entry> es = ledger_with_schema_change().entries();
+    es.erase(es.begin() + 2);  // the schema-change entry
+    es[2].seq = 3;             // close the gap a forger would otherwise leave
+
+    const otp::Integrity r =
+        verify_text(forge_canonical("overby-ops", "CUR-X.5/1.1.0", es));
+    CHECK(!r.intact);
+    CHECK_EQ(r.first_bad_seq, uint64_t{3});
+    CHECK(reason_has(r, "without a schema-change entry"));
+}
+
+static void test_an_announced_change_must_be_applied() {
+    TEST("an announcement the following entries ignore is caught, even with "
+         "every hash recomputed");
+
+    // Announce 1.1.0, keep publishing under 1.0.0. A reader trusting the
+    // announcement would read the later entries under the wrong rules.
+    std::vector<otp::Entry> es = ledger_with_schema_change().entries();
+    es[3].schema_version = "CUR-X.5/1.0.0";
+
+    const otp::Integrity r =
+        verify_text(forge_canonical("overby-ops", "CUR-X.5/1.0.0", es));
+    CHECK(!r.intact);
+    CHECK_EQ(r.first_bad_seq, uint64_t{4});
+    CHECK(reason_has(r, "announced but not applied"));
+
+    // Or announce one version and switch to another.
+    es[3].schema_version = "CUR-X.5/2.0.0";
+    const otp::Integrity r2 =
+        verify_text(forge_canonical("overby-ops", "CUR-X.5/2.0.0", es));
+    CHECK(!r2.intact);
+    CHECK(reason_has(r2, "announced but not applied"));
+}
+
+static void test_header_schema_must_match_the_version_in_force() {
+    TEST("the header cannot claim a schema other than the one in force at the "
+         "end of its entries");
+
+    // After the change: the header must say 1.1.0. Editing only the header
+    // back to 1.0.0 leaves every entry hash intact and is still caught.
+    const otp::Ledger l = ledger_with_schema_change();
+    std::string text = l.to_canonical();
+    const size_t nl = text.find('\n');
+    std::string header = text.substr(0, nl);
+    header.replace(header.find("CUR-X.5/1.1.0"), 13, "CUR-X.5/1.0.0");
+    const otp::Integrity r = verify_text(header + text.substr(nl));
+    CHECK(!r.intact);
+    CHECK(reason_has(r, "header"));
+
+    // A ledger whose last entry IS the change is already under the new
+    // version: the next entry will carry it, so the header must say so.
+    otp::Ledger ending = make_ledger();
+    ending.set_instance("overby-ops", "CUR-X.5/1.0.0");
+    ending.publish(otp::SUBJ_INSTITUTION, "vendor-corp", "procurement",
+                   otp::ST_DETERMINED, 10, 2, "OTB-1", "spend");
+    CHECK(ending.change_schema("CUR-X.5/1.1.0", 20, "amendment") != nullptr);
+    CHECK(ending.verify().intact);
+    std::string et = ending.to_canonical();
+    CHECK(et.rfind("OTP\t1.0.0\toverby-ops\tCUR-X.5/1.1.0\n", 0) == 0);
+    const size_t enl = et.find('\n');
+    std::string eh = et.substr(0, enl);
+    eh.replace(eh.find("CUR-X.5/1.1.0"), 13, "CUR-X.5/1.0.0");
+    CHECK(!verify_text(eh + et.substr(enl)).intact);
+}
+
+static void test_the_schema_change_kind_is_reserved() {
+    TEST("only change_schema() can announce a schema change");
+
+    otp::Ledger l = make_ledger();
+    l.set_instance("overby-ops", "CUR-X.5/1.0.0");
+    l.publish(otp::SUBJ_INSTITUTION, "vendor-corp", "procurement",
+              otp::ST_DETERMINED, 10, 2, "OTB-1", "spend");
+
+    // publish() with the reserved kind would append an announcement that never
+    // takes effect, leaving a ledger that stops verifying at its next entry.
+    bool threw = false;
+    try {
+        l.publish(otp::SUBJ_INSTITUTION, "overby-ops", otp::SCHEMA_CHANGE_KIND,
+                  otp::ST_DETERMINED, 20, 0, "cite", "CUR-X.5/1.1.0");
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    CHECK(threw);
+    CHECK_EQ(l.size(), size_t{1});
+    CHECK_EQ(l.schema_version(), std::string("CUR-X.5/1.0.0"));
+    CHECK(l.verify().intact);
+}
+
+static void test_change_schema_refuses_what_it_cannot_record() {
+    TEST("change_schema() refuses, and changes nothing, where no honest change "
+         "can be recorded");
+
+    // Nothing published yet: there is no history to protect, and
+    // set_instance() is the way to pick a schema.
+    otp::Ledger empty = make_ledger();
+    empty.set_instance("overby-ops", "CUR-X.5/1.0.0");
+    CHECK(empty.change_schema("CUR-X.5/1.1.0", 1, "a") == nullptr);
+    CHECK_EQ(empty.schema_version(), std::string("CUR-X.5/1.0.0"));
+    CHECK(empty.set_instance("overby-ops", "CUR-X.5/1.1.0"));
+
+    // No instance: an unlabelled ledger changing its rules says nothing about
+    // whose rules changed.
+    otp::Ledger anon = make_ledger();
+    anon.publish(otp::SUBJ_INSTITUTION, "vendor-corp", "procurement",
+                 otp::ST_DETERMINED, 10, 2, "OTB-1", "spend");
+    CHECK(anon.change_schema("CUR-X.5/1.1.0", 20, "a") == nullptr);
+    CHECK_EQ(anon.size(), size_t{1});
+
+    otp::Ledger l = make_ledger();
+    l.set_instance("overby-ops", "CUR-X.5/1.0.0");
+    l.publish(otp::SUBJ_INSTITUTION, "vendor-corp", "procurement",
+              otp::ST_DETERMINED, 10, 2, "OTB-1", "spend");
+
+    // No new version, or the one already in force: nothing would change but
+    // the record would say something had.
+    CHECK(l.change_schema("", 20, "a") == nullptr);
+    CHECK(l.change_schema("CUR-X.5/1.0.0", 20, "a") == nullptr);
+    CHECK_EQ(l.size(), size_t{1});
+
+    // The instance is still locked: a schema change is not a back door to it.
+    CHECK(l.change_schema("CUR-X.5/1.1.0", 20, "a") != nullptr);
+    CHECK(!l.set_instance("aevoria", "CUR-X.5/1.1.0"));
+    CHECK_EQ(l.get(2)->instance, std::string("overby-ops"));
+    CHECK(l.verify().intact);
+}
+
+static void test_registry_accepts_a_schema_change_as_an_extension() {
+    TEST("a registry holding an earlier copy accepts a later schema change as "
+         "an ordinary append, not a rewrite");
+
+    otp::Registry reg = make_registry("overby-ops");
+
+    otp::Ledger l = make_ledger();
+    l.set_instance("overby-ops", "CUR-X.5/1.0.0");
+    l.publish(otp::SUBJ_INSTITUTION, "vendor-corp", "procurement",
+              otp::ST_DETERMINED, 10, 2, "OTB-1", "spend");
+    const auto first = reg.ingest("ops", l.to_canonical(), 10);
+    CHECK_EQ(static_cast<int>(first.status), static_cast<int>(otp::ING_ACCEPTED));
+
+    l.change_schema("CUR-X.5/1.1.0", 20, "amendment");
+    l.publish(otp::SUBJ_INSTITUTION, "vendor-corp", "procurement",
+              otp::ST_DETERMINED, 30, 2, "OTB-1", "spend");
+    const auto second = reg.ingest("ops", l.to_canonical(), 30);
+    CHECK_EQ(static_cast<int>(second.status), static_cast<int>(otp::ING_ACCEPTED));
+    CHECK_EQ(reg.source("ops")->ledger.size(), size_t{3});
+    CHECK(reg.publishers_with_rewrite_attempts().empty());
+}
+
 int main() {
     std::printf("Overby Ledger %s\n\n", otp::OTP_VERSION);
 
@@ -716,6 +1087,16 @@ int main() {
     test_registry_own_ledger_is_a_real_ledger();
     test_cross_publisher_reporting_resolves_corrections();
     test_two_registries_collecting_the_same_sources_agree();
+    test_the_forger_is_faithful();
+    test_a_schema_change_is_an_entry();
+    test_old_entries_keep_their_schema();
+    test_a_schema_change_cannot_be_quiet();
+    test_an_announcement_cannot_be_removed();
+    test_an_announced_change_must_be_applied();
+    test_header_schema_must_match_the_version_in_force();
+    test_the_schema_change_kind_is_reserved();
+    test_change_schema_refuses_what_it_cannot_record();
+    test_registry_accepts_a_schema_change_as_an_extension();
 
     std::printf("\n%d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;

@@ -2,8 +2,8 @@
 
 *Decisions taken, their consequences, and what remains open.*
 
-- **Status:** Decisions agreed, specification in progress, **nothing built yet**
-- **Date:** 2026-07-30
+- **Status:** Decisions agreed; the ledger, the aggregator and schema changes are built (§7). §6.2–§6.5 remain open
+- **Date:** 2026-07-30, status updated 2026-12-16
 
 This document exists because the ledger touches five repositories and two very
 different kinds of subject matter, and the interaction surface has to be settled
@@ -263,6 +263,9 @@ the narrowing is as durable as everything else in the record.
 reinterpreted. A reader knows which rules were in force when each entry was made,
 so a later narrowing cannot be applied backwards to make old entries mean less.
 
+Rules 2 and 3 are built: `Ledger::change_schema()` and the checks in
+`verify()`, described in `LEDGER.md` §6.2 and §7 below.
+
 **4. Narrowing requires external agreement** — an auditor, insurer, or agency
 whose concurrence is recorded. This one is a commitment rather than a mechanism,
 and it is the only one of the four that code cannot enforce.
@@ -315,3 +318,23 @@ diffs.
 - `run_builtin_test()`, named to match `CURStateMachine`'s method of the same
   shape: a check that runs because the clock advanced, which is the only way
   to notice that nothing arrived
+
+**Schema changes — §6.6 rules 2 and 3, built 2026-12-16:**
+
+- `Ledger::change_schema()` appends the change as an entry of the reserved
+  kind `otp.schema_change`, under the old version, with the new version in
+  `detail` and the authority in `citation`. It is named conduct: the ledger's
+  instance is the subject, so `entries_naming(instance)` lists every change.
+- `verify()` used to require every entry to carry the header's schema, which
+  made rule 2 impossible: a publisher who needed a new version had to start a
+  new ledger, and a new ledger is a break in continuity no reader can tell from
+  a quiet narrowing. It now allows a version to change only straight after an
+  announcement, requires an announcement to be applied, and checks the header
+  against the version in force at the end. Tests re-chain forged histories with
+  every hash recomputed, as a publisher controlling every copy could, and
+  `verify()` still refuses them.
+- `publish()` throws on the reserved kind rather than append an announcement
+  that never takes effect.
+- `to_json()` now shows each entry's schema, for rule 3.
+- Rules 1 and 4 stay governance. The library records a change; it does not
+  judge whether the change was allowed.

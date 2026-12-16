@@ -186,6 +186,12 @@ const Entry& Ledger::publish(SubjectKind kind, const std::string& subject_id,
                              uint64_t tick, uint8_t severity,
                              const std::string& citation,
                              const std::string& detail) {
+    if (event_kind == SCHEMA_CHANGE_KIND) {
+        throw std::invalid_argument(
+            "otp::Ledger::publish: the schema-change kind is reserved; use "
+            "change_schema()");
+    }
+
     Entry e;
     e.tick = tick;
     e.kind = event_kind;
@@ -196,6 +202,34 @@ const Entry& Ledger::publish(SubjectKind kind, const std::string& subject_id,
     e.disclosure = disclosure_for(kind);
     e.subject_id = subject_id;
     return append(std::move(e));
+}
+
+const Entry* Ledger::change_schema(const std::string& new_schema_version,
+                                   uint64_t tick,
+                                   const std::string& citation) {
+    if (entries_.empty() || instance_.empty()) return nullptr;
+    if (new_schema_version.empty() || new_schema_version == schema_version_) {
+        return nullptr;
+    }
+
+    // The ledger is the one changing its own rules, so it is the subject, and
+    // it is named: a schema change is an institution's conduct, and a reader
+    // looking for every change a ledger made to what it publishes finds them
+    // with entries_naming(instance()).
+    Entry e;
+    e.tick = tick;
+    e.kind = SCHEMA_CHANGE_KIND;
+    e.citation = citation;
+    e.detail = new_schema_version;
+    e.standing = ST_DETERMINED;
+    e.disclosure = DISC_NAMED;
+    e.subject_id = instance_;
+
+    // Appended under the version in force when the change was made — rule 2.
+    // Only afterwards does the new one take effect.
+    const Entry& appended = append(std::move(e));
+    schema_version_ = new_schema_version;
+    return &appended;
 }
 
 const Entry* Ledger::correct(uint64_t corrects_seq, Standing new_standing,
@@ -272,18 +306,63 @@ Integrity Ledger::verify() const {
         // instance() trustworthy: a copy whose header alone was edited is
         // caught, rather than silently reporting an instance none of its
         // entries actually claim.
-        if (e.instance != instance_ || e.schema_version != schema_version_) {
+        if (e.instance != instance_) {
             r.intact = false;
             r.first_bad_seq = e.seq;
             r.first_bad_index = i;
-            r.reason = "entry instance/schema does not match this ledger's "
-                       "header — the header was edited independently of the "
-                       "entries it labels";
+            r.reason = "entry instance does not match this ledger's header — "
+                       "the header was edited independently of the entries it "
+                       "labels";
             return r;
+        }
+
+        // Design record §6.6, rule 2: a schema version may change only
+        // straight after an entry announcing it. Every entry is hashed with its
+        // own version, so this cannot be passed by editing versions after the
+        // fact; it catches a publisher who switched versions without saying so.
+        if (i > 0) {
+            const Entry& prev = entries_[i - 1];
+            const bool announced = prev.kind == SCHEMA_CHANGE_KIND;
+            if (announced && e.schema_version != prev.detail) {
+                r.intact = false;
+                r.first_bad_seq = e.seq;
+                r.first_bad_index = i;
+                r.reason = "schema change announced but not applied: this "
+                           "entry does not carry the version the entry before "
+                           "it announced";
+                return r;
+            }
+            if (!announced && e.schema_version != prev.schema_version) {
+                r.intact = false;
+                r.first_bad_seq = e.seq;
+                r.first_bad_index = i;
+                r.reason = "schema version changed without a schema-change "
+                           "entry: an unannounced change is a quiet narrowing";
+                return r;
+            }
         }
 
         expected_prev = e.entry_hash;
         ++expected_seq;
+    }
+
+    // The header's schema is the version the next entry would be published
+    // under: the last entry's, or the one it announced if it is a change.
+    if (!entries_.empty()) {
+        const Entry& last = entries_.back();
+        const std::string& in_force = last.kind == SCHEMA_CHANGE_KIND
+                                          ? last.detail
+                                          : last.schema_version;
+        if (in_force != schema_version_) {
+            r.intact = false;
+            r.first_bad_seq = last.seq;
+            r.first_bad_index = entries_.size() - 1;
+            r.reason = "the header's schema version does not match the "
+                       "version in force at the end of its entries — the "
+                       "header was edited independently of the entries it "
+                       "labels";
+            return r;
+        }
     }
     return r;
 }
@@ -443,7 +522,12 @@ std::string Ledger::to_json(size_t max_entries) const {
     for (const Entry& e : entries_) {
         if (max_entries != 0 && emitted >= max_entries) break;
         if (emitted != 0) os << ",";
-        os << "{\"seq\":" << e.seq << ",\"tick\":" << e.tick << ",\"kind\":\""
+        // The schema the entry was published under travels with it, so a
+        // reader sees which rules were in force for each entry (design record
+        // §6.6, rule 3) rather than only the ledger's current version.
+        os << "{\"seq\":" << e.seq << ",\"schema\":\""
+           << json_escape(e.schema_version) << "\",\"tick\":" << e.tick
+           << ",\"kind\":\""
            << json_escape(e.kind) << "\",\"citation\":\""
            << json_escape(e.citation) << "\",\"detail\":\""
            << json_escape(e.detail) << "\",\"severity\":"

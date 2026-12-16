@@ -216,7 +216,9 @@ things it publishes.
    wrong is exactly what a reader needs.
 3. **Selective publication.** Sequence numbers are gap-free by construction, so
    an omission is a hole visible before any hash is checked.
-4. **Quiet revision.** The chain, plus distributed copies.
+4. **Quiet revision.** The chain, plus distributed copies. That includes a
+   quiet change to the *rules*: a schema version can only change through an
+   entry announcing it (§6.2).
 
 ## 6. Usage
 
@@ -306,6 +308,34 @@ decisions made concrete rather than incidental implementation choices:
   refuses for anyone else — so the registry keeps its own append-only ledger
   of what it observed, and mirrors it on the same terms as everyone it
   watches.
+
+## 6.2 Changing the schema
+
+A ledger's schema version is not fixed for life, but it cannot change quietly
+(design record §6.6, rules 2 and 3). `change_schema()` appends the change as an
+entry of its own, in sequence and **under the old version**, with the new
+version in `detail` and the authority for the change in `citation`. Every entry
+after it carries the new version. Nothing already published is touched.
+
+```cpp
+ledger.change_schema("CUR-X.5/1.1.0", /*tick=*/3000,
+                     "CUR-X.5 amendment 1; concurrence recorded");
+
+ledger.schema_version();                    // "CUR-X.5/1.1.0", for the next entry
+ledger.entries_naming("aevoria");           // every change this ledger made to its rules
+```
+
+`verify()` refuses any other shape, even from a publisher who recomputes every
+hash: a version that differs from the entry before it with no announcement
+between them, an announcement the next entry ignores, or a header claiming a
+version other than the one in force. The kind `otp.schema_change` is reserved,
+and `publish()` throws `std::invalid_argument` if asked to use it.
+
+What this does **not** decide is whether a change is allowed. Narrowing the
+publishable set needs an entrenched amendment and external agreement (design
+record §6.6, rules 1 and 4). That is governance, and governance is not this
+library's job. What it guarantees is that a change cannot be made without
+leaving an entry in every copy taken afterwards.
 
 ## 7. Building
 

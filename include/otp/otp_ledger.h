@@ -74,12 +74,19 @@
 #define OTP_LEDGER_H
 
 #include <cstdint>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
 namespace otp {
 
 constexpr const char* OTP_VERSION = "1.0.0";
+
+// The event kind of a schema change — design record §6.6, rule 2. Reserved:
+// only Ledger::change_schema() appends an entry of this kind, and publish()
+// refuses it, because verify() reads such an entry as an announcement that the
+// next entry onward is published under the version in its `detail`.
+constexpr const char* SCHEMA_CHANGE_KIND = "otp.schema_change";
 
 // How a subject appears in a published entry.
 enum Disclosure : uint8_t {
@@ -223,11 +230,43 @@ public:
     bool set_instance(const std::string& instance,
                       const std::string& schema_version);
     const std::string& instance() const { return instance_; }
+
+    // The schema version the NEXT entry will be published under. After a
+    // change_schema() this is the new version; earlier entries keep the one
+    // they carry.
     const std::string& schema_version() const { return schema_version_; }
+
+    // Change the schema version mid-history — design record §6.6, rules 2
+    // and 3. The change is itself an entry, appended in sequence and published
+    // under the OLD version, with the new version in its `detail` and the
+    // authority for the change (the amendment, the external concurrence) in
+    // `citation`. Every entry after it carries the new version. Nothing already
+    // published is touched or reinterpreted.
+    //
+    // This is the only way a ledger's schema can change once it holds an
+    // entry, and verify() refuses any other: a version that differs from the
+    // entry before it, with no announcement between them, is a quiet narrowing,
+    // and a quiet narrowing is what the rule exists to make impossible.
+    //
+    // Returns nullptr and changes nothing if the ledger holds no entry yet (use
+    // set_instance()), has no instance, or `new_schema_version` is empty or the
+    // version already in force.
+    //
+    // This does not decide whether a change is allowed. Narrowing the
+    // publishable set is an entrenched amendment needing external agreement
+    // (§6.6, rules 1 and 4); that is governance, and this library takes no view
+    // on governance. What it guarantees is that the change cannot be quiet.
+    const Entry* change_schema(const std::string& new_schema_version,
+                               uint64_t tick, const std::string& citation);
 
     // Append an entry. Disclosure is decided from `kind` and cannot be
     // overridden: there is no parameter by which a caller elects to name a
     // person, and its absence is the protection.
+    //
+    // Throws std::invalid_argument if `event_kind` is SCHEMA_CHANGE_KIND. An
+    // entry of that kind announces a schema change, and one appended without
+    // the change actually happening would leave a ledger that no longer
+    // verifies. Use change_schema().
     const Entry& publish(SubjectKind kind, const std::string& subject_id,
                          const std::string& event_kind, Standing standing,
                          uint64_t tick, uint8_t severity,
